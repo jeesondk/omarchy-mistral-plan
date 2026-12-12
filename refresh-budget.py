@@ -3,13 +3,15 @@
 
 Reads the public billing API Vibe's own footer uses (/v1/billing/subscription and
 /v1/billing/budget) and writes the fields to merge into the panel's Vibe record.
-Service.qml does the merging. Exits non-zero on a failure worth retrying soon.
+It asks with Vibe's own sign-in through vibe-billing.py, or with an API key when Vibe
+can't be used. Service.qml does the merging. Exits non-zero on a failure worth retrying soon.
 """
 
 import json
 import math
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -25,10 +27,21 @@ MAX_RESPONSE_BYTES = 64 * 1024
 MAX_AMOUNT = 1_000_000_000
 PLAN_NAME = re.compile(r"[A-Za-z0-9_ -]{1,40}")
 CURRENCY = re.compile(r"[A-Z]{3}")
+VIBE_HELPER = Path(__file__).resolve().with_name("vibe-billing.py")
+VIBE_HELPER_UNSUPPORTED = 3
+VIBE_HELPER_TIMEOUT = 60
 
 
 class Refused(Exception):
-  """The key was refused, or may not read the budget."""
+  """The sign-in or key was refused, or may not read the budget."""
+
+
+class SignedOut(Exception):
+  """Vibe has no sign-in to use, or its keyring is locked."""
+
+
+class VibeUnusable(Exception):
+  """Vibe isn't installed, or is a version vibe-billing.py can't work with."""
 
 
 def state_home():
@@ -86,6 +99,76 @@ def fetch(key, path):
   if len(raw) > MAX_RESPONSE_BYTES:
     raise ValueError(f"{path} answer is too large")
   return json.loads(raw)
+
+
+def vibe_python():
+  """The Python of the environment Vibe is installed in (uv tool, pipx), or None."""
+  # The shell's PATH may lack ~/.local/bin, where uv links it.
+  command = shutil.which("vibe") or Path.home() / ".local" / "bin" / "vibe"
+  python = Path(command).resolve().with_name("python3")
+  return python if python.is_file() and os.access(python, os.X_OK) else None
+
+
+def billing_body(answer):
+  """The body of one relayed answer. Raises as fetch() does for a bad status."""
+  if not isinstance(answer, dict):
+    raise ValueError("no answer")
+  if answer.get("status") in (401, 403):
+    raise Refused(f"billing answered HTTP {answer['status']}")
+  if answer.get("status") != 200:
+    raise ValueError("unexpected status")
+  return answer.get("body")
+
+
+def read_with_vibe():
+  """(budget, subscription) asked with Vibe's own sign-in."""
+  python = vibe_python()
+  if python is None:
+    raise VibeUnusable
+  try:
+    result = subprocess.run(
+      [python, "-I", "-B", VIBE_HELPER], stdout=subprocess.PIPE, timeout=VIBE_HELPER_TIMEOUT
+    )
+  except subprocess.TimeoutExpired:
+    raise ValueError("Vibe did not answer in time") from None
+  if result.returncode == VIBE_HELPER_UNSUPPORTED:
+    raise VibeUnusable
+  if result.returncode != 0:
+    raise ValueError("Vibe's request failed")
+  answer = json.loads(result.stdout)
+  if not isinstance(answer, dict):
+    raise ValueError("not an object")
+  reason = answer.get("unavailable")
+  if reason == "transient":
+    raise ValueError("Vibe could not renew its sign-in yet")
+  if reason is not None:
+    raise SignedOut(str(reason))
+  budget = billing_body(answer.get("budget"))
+  try:
+    return budget, billing_body(answer.get("subscription"))
+  except (Refused, ValueError):
+    return budget, None
+
+
+def read_with_key(key):
+  """(budget, subscription) asked with an API key."""
+  budget = fetch(key, "budget")
+  try:
+    return budget, fetch(key, "subscription")
+  except (Refused, OSError, ValueError):
+    return budget, None
+
+
+def read_billing():
+  try:
+    return read_with_vibe()
+  except (VibeUnusable, SignedOut) as error:
+    key = api_key()
+    if key:
+      return read_with_key(key)
+    if isinstance(error, SignedOut):
+      raise
+    raise VibeUnusable(f"no usable Vibe, and no {KEY_NAME} in the environment or Vibe's .env") from None
 
 
 def number(value):
@@ -182,26 +265,20 @@ def forget():
 
 
 def main():
-  key = api_key()
-  if not key:
-    print(f"mistral-plan: no {KEY_NAME} in the environment or Vibe's .env", file=sys.stderr)
-    forget()
-    return 0
-
   try:
-    budget = fetch(key, "budget")
-  except Refused as error:
+    budget, subscription = read_billing()
+  except (Refused, VibeUnusable) as error:
     print(f"mistral-plan: {error}", file=sys.stderr)
     forget()
     return 0
+  except SignedOut as error:
+    # A keyring still locked at login reads the same, so look again soon.
+    print(f"mistral-plan: Vibe's sign-in is {error}; run vibe --setup if this persists", file=sys.stderr)
+    forget()
+    return 1
   except (OSError, ValueError) as error:
     print(f"mistral-plan: budget unavailable: {type(error).__name__}", file=sys.stderr)
     return 1
-
-  try:
-    subscription = fetch(key, "subscription")
-  except (Refused, OSError, ValueError):
-    subscription = None
 
   patch = build_patch(budget, subscription, int(time.time() * 1000))
   if patch is None:

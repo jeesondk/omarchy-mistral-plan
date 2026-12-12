@@ -16,9 +16,10 @@ These are example numbers.
 
 ## Install
 
-You need Omarchy with the Agents panel, and a Mistral API key in `~/.vibe/.env`
-or the `MISTRAL_API_KEY` environment variable. Keys Vibe keeps in the system
-keyring aren't read.
+You need Omarchy with the Agents panel, and Mistral Vibe installed with `uv tool`
+(or Mistral's installer, which uses it) and signed in, by browser or API key.
+Without a usable Vibe or sign-in, the plugin falls back to an API key in
+`MISTRAL_API_KEY` or `~/.vibe/.env`.
 
 ```bash
 omarchy plugin add https://github.com/jeesondk/omarchy-mistral-plan.git --enable
@@ -34,12 +35,16 @@ The panel's next refresh removes everything the plugin added.
 
 ## What it reads
 
-- **Network:** every 15 minutes, or 5 minutes after a failed check, it sends your
-  API key to `api.mistral.ai`, and nowhere else, to call `GET /v1/billing/budget`
-  and `GET /v1/billing/subscription`. These are the calls Vibe uses for its footer.
+- **Network:** every 15 minutes, or 5 minutes after a failed check, it calls
+  `GET /v1/billing/budget` and `GET /v1/billing/subscription` on `api.mistral.ai`.
+  These are the calls Vibe uses for its footer.
+- **Sign-in:** `vibe-billing.py` runs in Vibe's own Python and uses Vibe's code to
+  make those calls, so Vibe reads and renews its own sign-in in the system keyring.
+  The plugin itself never sees those tokens.
 - **Files:** it writes the result to
   `~/.local/state/omarchy/mistral-plan/budget.json` and adds it to the panel's
-  `vibe.json` record. It reads `~/.vibe/.env` and never writes to `~/.vibe`.
+  `vibe.json` record. It may read `~/.vibe/.env`. Vibe's code can
+  update its own files in `~/.vibe`, as it does when you start Vibe.
 
 ## What it can't show
 
@@ -55,10 +60,12 @@ included allowance, not an invoice.
 
 ## Limitations
 
+- It uses Vibe's internal modules, so a Vibe update can break it. It then falls back
+  to an API key, if there is one. Tested with Vibe 3.2.3.
 - Only tested on one Team plan. Other plans may answer differently.
 - Mistral's billing API is tagged beta and could change.
 - `/v1/billing/budget` needs the `see_org_inference_usage` permission. Without it,
-  or if the key is refused, the plugin removes its figures.
+  or if the sign-in is refused, the plugin removes its figures.
 - It re-applies its figures each time Omarchy's collector rewrites the record, so
   they're missing for a few milliseconds on each panel refresh.
 - After editing `Service.qml`, run `omarchy restart shell` to load the new code.

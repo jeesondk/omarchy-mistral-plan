@@ -2,8 +2,11 @@
 """Checks how Mistral's billing answers become panel fields. Makes no network calls."""
 
 import importlib.util
+import json
+import subprocess
 import unittest
 from pathlib import Path
+from unittest import mock
 
 SCRIPT = Path(__file__).resolve().parent.parent / "refresh-budget.py"
 spec = importlib.util.spec_from_file_location("refresh_budget", SCRIPT)
@@ -90,6 +93,51 @@ class BuildPatch(unittest.TestCase):
 
   def test_non_object_answer_is_rejected(self):
     self.assertIsNone(plugin.build_patch([], None, 1))
+
+
+class ReadBilling(unittest.TestCase):
+  """Which credential is used, and what each way of failing means."""
+
+  def read(self, answer=None, code=0, key="", python="/fake/python3"):
+    done = subprocess.CompletedProcess([], code, stdout=json.dumps(answer).encode())
+    with (
+      mock.patch.object(plugin, "vibe_python", return_value=python),
+      mock.patch.object(plugin.subprocess, "run", return_value=done),
+      mock.patch.object(plugin, "api_key", return_value=key),
+      mock.patch.object(plugin, "fetch", side_effect=lambda _, path: f"key:{path}"),
+    ):
+      return plugin.read_billing()
+
+  def test_vibes_sign_in_comes_before_a_key(self):
+    answer = {"budget": {"status": 200, "body": {"a": 1}}, "subscription": {"status": 200, "body": {"b": 2}}}
+    self.assertEqual(self.read(answer, key="fake"), ({"a": 1}, {"b": 2}))
+
+  def test_budget_survives_a_failed_subscription(self):
+    for subscription in ({"status": 403, "body": None}, {"status": 500, "body": None}, None):
+      with self.subTest(subscription):
+        answer = {"budget": {"status": 200, "body": {}}, "subscription": subscription}
+        self.assertEqual(self.read(answer), ({}, None))
+
+  def test_a_key_stands_in_when_vibe_cannot_be_used(self):
+    expected = ("key:budget", "key:subscription")
+    self.assertEqual(self.read(python=None, key="fake"), expected)
+    self.assertEqual(self.read(code=3, key="fake"), expected)
+    self.assertEqual(self.read({"unavailable": "missing"}, key="fake"), expected)
+
+  def test_nothing_to_sign_in_with(self):
+    with self.assertRaises(plugin.VibeUnusable):
+      self.read(python=None)
+    with self.assertRaises(plugin.SignedOut):
+      self.read({"unavailable": "reauthentication_required"})
+
+  def test_refusal_is_not_retried_with_a_key(self):
+    with self.assertRaises(plugin.Refused):
+      self.read({"budget": {"status": 403, "body": None}}, key="fake")
+
+  def test_passing_trouble_is_worth_a_retry(self):
+    for answer, code in (({"unavailable": "transient"}, 0), ({"budget": {"status": 503}}, 0), ([], 0), (None, 1)):
+      with self.subTest(answer=answer, code=code), self.assertRaises(ValueError):
+        self.read(answer, code)
 
 
 if __name__ == "__main__":
