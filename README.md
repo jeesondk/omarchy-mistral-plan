@@ -89,12 +89,7 @@ Vibe what Omarchy gives Claude Code and Codex: an app launcher with an icon in
 your theme, Install and Remove menu entries, the shared `~/.agents/AGENTS.md`
 rules, and a terminal button and Make icons on the Vibe section this plugin
 fills in. It's an installer rather than a plugin, because those live outside
-the shell:
-
-```bash
-git clone https://github.com/jeesondk/omarchy-vibe.git
-cd omarchy-vibe && ./install.sh
-```
+the shell; its README has the steps.
 
 ## Tests
 
