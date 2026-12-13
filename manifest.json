@@ -1,8 +1,8 @@
 {
   "schemaVersion": 1,
-  "id": "jesper.mistral-plan",
+  "id": "io.github.jeesondk.mistral-plan",
   "name": "Mistral plan and spend",
-  "version": "2.1.0",
+  "version": "2.2.0",
   "author": "jeesondk",
   "license": "MIT",
   "description": "Shows your Mistral plan, Vibe budget and spend in the Agents panel by checking api.mistral.ai every 15 minutes with Mistral Vibe's sign-in.",

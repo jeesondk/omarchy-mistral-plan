@@ -18,6 +18,7 @@ These are example numbers.
 
 You need Omarchy with the Agents panel, and Mistral Vibe installed with `uv tool`
 (or Mistral's installer, which uses it) and signed in, by browser or API key.
+The plugin's helpers run with `python3`, which Omarchy includes.
 Without a usable Vibe or sign-in, the plugin falls back to an API key in
 `MISTRAL_API_KEY` or `~/.vibe/.env`.
 
@@ -28,10 +29,21 @@ omarchy plugin add https://github.com/jeesondk/omarchy-mistral-plan.git --enable
 If nothing appears, run `omarchy restart shell`. To turn it off:
 
 ```bash
-omarchy plugin disable jesper.mistral-plan
+omarchy plugin disable io.github.jeesondk.mistral-plan
 ```
 
 The panel's next refresh removes everything the plugin added.
+
+## Remove
+
+```bash
+omarchy plugin remove io.github.jeesondk.mistral-plan
+rm -rf ~/.local/state/omarchy/mistral-plan
+```
+
+The second line deletes the last figures the plugin saved. Nothing else is
+left behind: Vibe's own files and sign-in are Vibe's, and the Agents panel
+drops the plugin's figures at its next refresh.
 
 ## What it reads
 
