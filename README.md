@@ -4,15 +4,10 @@ An [Omarchy](https://omarchy.org) shell plugin that adds your Mistral plan, Vibe
 budget and API budget to the Agents panel, next to Claude Code, OpenRouter and
 the rest. Omarchy's built-in Mistral Vibe section only shows local stats.
 
-```
-Mistral Vibe                       Team · PAYG
-Vibe     ▓▓▓▓▓░░░░░░░░░              23d 15h
-API      ░░░░░░░░░░░░░░              23d 15h
-Balance  ▓▓▓▓▓▓▓▓░░░░░░              €180.00
-€120.00 spent of €300.00 funded
-```
+![The Mistral Vibe section of the Agents panel with the plan, Vibe and API budgets, and the balance](preview.png)
 
-These are example numbers.
+These are example numbers: a Team plan with pay-as-you-go on, 40% of a €300
+Vibe budget used and the API budget untouched.
 
 ## Install
 
