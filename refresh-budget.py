@@ -17,6 +17,7 @@ import sys
 import tempfile
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from datetime import datetime
 from pathlib import Path
@@ -80,9 +81,28 @@ def api_key():
   return ""
 
 
+class RefuseRedirects(urllib.request.HTTPRedirectHandler):
+  """Mistral's billing API answers in place. A redirect would carry the key to
+  wherever it points, as urllib keeps the Authorization header across one."""
+
+  def redirect_request(self, req, fp, code, msg, headers, newurl):
+    raise urllib.error.HTTPError(req.full_url, code, "redirect refused", headers, fp)
+
+
+OPENER = urllib.request.build_opener(RefuseRedirects)
+
+
+def same_origin(url, base):
+  a, b = urllib.parse.urlsplit(url), urllib.parse.urlsplit(base)
+  return (a.scheme, a.hostname, a.port) == (b.scheme, b.hostname, b.port)
+
+
 def fetch(key, path):
+  url = API_BASE + path
+  if not same_origin(url, API_BASE):
+    raise ValueError(f"{path} is not on {API_BASE}")
   request = urllib.request.Request(
-    API_BASE + path,
+    url,
     headers={
       "Authorization": f"Bearer {key}",
       "Accept": "application/json",
@@ -90,7 +110,7 @@ def fetch(key, path):
     },
   )
   try:
-    with urllib.request.urlopen(request, timeout=15) as response:
+    with OPENER.open(request, timeout=15) as response:
       raw = response.read(MAX_RESPONSE_BYTES + 1)
   except urllib.error.HTTPError as error:
     if error.code in (401, 403):

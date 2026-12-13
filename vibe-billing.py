@@ -24,8 +24,17 @@ except ImportError as error:
   raise SystemExit(UNSUPPORTED)
 
 
+API_HOST = "api.mistral.ai"
+
+
 async def ask(client, path):
-  response = await client.get(path)
+  # Vibe's client never follows redirects; asked outright so a later Vibe
+  # can't change that under the plugin. An answer from anywhere but the API's
+  # own HTTPS host is not read.
+  response = await client.get(path, follow_redirects=False)
+  url = response.request.url
+  if url.scheme != "https" or url.host != API_HOST:
+    raise ValueError("answer from outside the Mistral API")
   body = None
   if response.status_code == 200 and len(response.content) <= MAX_RESPONSE_BYTES:
     try:

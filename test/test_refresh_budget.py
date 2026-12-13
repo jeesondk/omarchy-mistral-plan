@@ -1,9 +1,12 @@
 #!/usr/bin/python3
-"""Checks how Mistral's billing answers become panel fields. Makes no network calls."""
+"""Checks how Mistral's billing answers become panel fields. Its only network
+calls are to servers it starts on 127.0.0.1."""
 
 import importlib.util
 import json
+import http.server
 import subprocess
+import threading
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -138,6 +141,73 @@ class ReadBilling(unittest.TestCase):
     for answer, code in (({"unavailable": "transient"}, 0), ({"budget": {"status": 503}}, 0), ([], 0), (None, 1)):
       with self.subTest(answer=answer, code=code), self.assertRaises(ValueError):
         self.read(answer, code)
+
+
+class Server:
+  """A local HTTP server answering every GET with `answer(handler)`; it records
+  the Authorization header of each request it gets."""
+
+  def __init__(self, answer):
+    self.seen = []
+    seen = self.seen
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+      def do_GET(self):
+        seen.append(self.headers.get("Authorization"))
+        answer(self)
+
+      def log_message(self, *args):
+        pass
+
+    self.httpd = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+    self.url = f"http://127.0.0.1:{self.httpd.server_port}"
+    threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+
+  def close(self):
+    self.httpd.shutdown()
+    self.httpd.server_close()
+
+
+class Fetch(unittest.TestCase):
+  def serve(self, answer):
+    server = Server(answer)
+    self.addCleanup(server.close)
+    return server
+
+  def test_the_key_never_follows_a_redirect(self):
+    elsewhere = self.serve(lambda h: (h.send_response(200), h.end_headers(), h.wfile.write(b"{}")))
+
+    def redirect(handler):
+      handler.send_response(302)
+      handler.send_header("Location", elsewhere.url + "/stolen")
+      handler.end_headers()
+
+    api = self.serve(redirect)
+    with mock.patch.object(plugin, "API_BASE", api.url + "/v1/billing/"):
+      with self.assertRaises(plugin.urllib.error.HTTPError) as caught:
+        plugin.fetch("secret", "budget")
+    self.assertEqual(caught.exception.code, 302)
+    self.assertEqual(api.seen, ["Bearer secret"])
+    self.assertEqual(elsewhere.seen, [])
+
+  def test_an_answer_in_place_is_read(self):
+    def ok(handler):
+      handler.send_response(200)
+      handler.end_headers()
+      handler.wfile.write(json.dumps({"vibe_budget": {}}).encode())
+
+    api = self.serve(ok)
+    with mock.patch.object(plugin, "API_BASE", api.url + "/v1/billing/"):
+      self.assertEqual(plugin.fetch("secret", "budget"), {"vibe_budget": {}})
+
+  def test_only_the_apis_own_origin_counts(self):
+    base = "https://api.mistral.ai/v1/billing/"
+    self.assertTrue(plugin.same_origin(base + "budget", base))
+    for url in ("http://api.mistral.ai/v1/billing/budget",
+                "https://api.mistral.ai.example/v1/billing/budget",
+                "https://api.mistral.ai:8443/v1/billing/budget",
+                "https://elsewhere.example/v1/billing/budget"):
+      self.assertFalse(plugin.same_origin(url, base), url)
 
 
 if __name__ == "__main__":
