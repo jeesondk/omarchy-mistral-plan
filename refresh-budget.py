@@ -16,6 +16,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import tomllib
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -27,6 +28,8 @@ KEY_NAME = "MISTRAL_API_KEY"
 MAX_RESPONSE_BYTES = 64 * 1024
 MAX_AMOUNT = 1_000_000_000
 PLAN_NAME = re.compile(r"[A-Za-z0-9_ -]{1,40}")
+# Internal plan names -> display names (INDIVIDUAL is the chat plan sold as Pro).
+PLAN_NAMES = {"FREE": "Free", "INDIVIDUAL": "Pro", "EDU": "Student", "TEAM": "Team"}
 CURRENCY = re.compile(r"[A-Z]{3}")
 VIBE_HELPER = Path(__file__).resolve().with_name("vibe-billing.py")
 VIBE_HELPER_UNSUPPORTED = 3
@@ -213,8 +216,23 @@ def read_pool(detail):
   return used, total, currency, reset
 
 
-def meter(title, pool):
-  return {"label": f"{title} budget", "title": title, "percent": pool[0] / 100, "resetsAt": pool[3]}
+def read_window(pool, name):
+  """One named window of a budget pool as (used %, reset), or None."""
+  windows = pool.get("windows") if isinstance(pool, dict) else None
+  if not isinstance(windows, list):
+    return None
+  for window in windows:
+    if not isinstance(window, dict) or window.get("name") != name:
+      continue
+    used, reset = number(window.get("usage_percentage")), window.get("resets_at")
+    if used is None or not isinstance(reset, str):
+      return None
+    try:
+      datetime.fromisoformat(reset)
+    except ValueError:
+      return None
+    return used, reset
+  return None
 
 
 def build_patch(budget, subscription, now_ms):
@@ -223,37 +241,43 @@ def build_patch(budget, subscription, now_ms):
   A plan includes a monthly Vibe Code pool and a smaller API pool, each consumed
   first. Pay-as-you-go credits pay for anything past them, but the API only says
   whether PAYG is on, not what it has cost: usage_percentage is documented as 0-100.
-  The Vibe pool gets the balance block, as the panel only has one per agent; the API
-  pool gets a meter.
+  The weekly window gets its own row; the balance slot shows the API credit
+  (falls back to the Vibe pool without one).
   """
   if not isinstance(budget, dict):
     return None
-  vibe = read_pool(budget.get("vibe_budget"))
+  vibe_pool = budget.get("vibe_budget")
+  vibe = read_pool(vibe_pool)
   if vibe is None:
     return None
-  used, total, currency, _ = vibe
-  spent = total * used / 100
+  used, total, currency, reset = vibe
 
-  limits = [meter("Vibe", vibe)]
+  limits = []
+  week = read_window(vibe_pool, "week")
+  if week is not None:
+    limits.append({"label": "Vibe weekly budget", "percent": week[0] / 100, "resetsAt": week[1]})
+  limits.append({"label": "Vibe monthly budget", "percent": used / 100, "resetsAt": reset})
+
   api = read_pool(budget.get("api_budget"))
-  if api is not None:
-    limits.append(meter("API", api))
+  b_used, b_total, b_currency, _ = api if api is not None else vibe
+  b_spent = b_total * b_used / 100
 
   patch = {
     "ready": True,
     "limits": limits,
     "limitsFetchedAt": now_ms,
     "balance": {
-      "remaining": round(max(0.0, total - spent), 2),
-      "funded": round(total, 2),
-      "spent": round(spent, 2),
-      "currency": currency,
+      "remaining": round(max(0.0, b_total - b_spent), 2),
+      "funded": round(b_total, 2),
+      # Sub-cent precision for the panel's hover tooltip.
+      "spent": round(b_spent, 6),
+      "currency": b_currency,
     },
   }
 
   name = subscription.get("plan_name") if isinstance(subscription, dict) else None
   if isinstance(name, str) and PLAN_NAME.fullmatch(name.strip()):
-    plan = name.strip().capitalize()
+    plan = PLAN_NAMES.get(name.strip().upper(), name.strip().capitalize())
     payg = subscription.get("vibe_payg_enabled") is True or subscription.get("payg_enabled") is True
     patch["tierLabel"] = f"{plan} · PAYG" if payg else plan
   return patch
@@ -284,27 +308,193 @@ def forget():
     print(f"mistral-plan: could not refresh the panel: {error}", file=sys.stderr)
 
 
+# Run Omarchy's collector against a shadow Vibe home (real logs by symlink,
+# config declaring the catalog's Mistral models) so sessions on models a
+# minimal config never declares still count. The real config.toml is untouched.
+
+BILLING_KEYS = ("limits", "limitsFetchedAt", "limitsStale", "balance", "tierLabel", "ready")
+
+
+def read_json_file(path):
+  try:
+    data = json.loads(Path(path).read_text(encoding="utf-8"))
+  except (OSError, ValueError, UnicodeDecodeError):
+    return None
+  return data if isinstance(data, dict) else None
+
+
+def catalog_mistral_models():
+  """(id, aliases) of the Mistral-published models in Vibe's catalog cache."""
+  cache = read_json_file(vibe_home() / "model_catalog_cache.json")
+  if not cache:
+    return []
+  newest = None
+  for entry in cache.values():
+    if not isinstance(entry, dict):
+      continue
+    stored = entry.get("stored_at_timestamp")
+    payload = entry.get("payload")
+    if isinstance(stored, bool) or not isinstance(stored, (int, float)) or not isinstance(payload, dict):
+      continue
+    if newest is None or stored > newest[0]:
+      newest = (stored, payload)
+  if newest is None:
+    return []
+  models = newest[1].get("models")
+  out = []
+  for model in models if isinstance(models, list) else []:
+    if not isinstance(model, dict) or model.get("publisher") != "mistral":
+      continue
+    mid = model.get("id")
+    if not isinstance(mid, str) or not mid:
+      continue
+    aliases = [a for a in model.get("aliases") or [] if isinstance(a, str) and a]
+    out.append((mid, aliases))
+  return out
+
+
+def declared_model_aliases(config_text):
+  """The model aliases a config text already declares, or None when unparseable."""
+  try:
+    config = tomllib.loads(config_text)
+  except tomllib.TOMLDecodeError:
+    return None
+  models = config.get("models")
+  aliases = set(models.keys()) if isinstance(models, dict) else set()
+  entries = list(models.values()) if isinstance(models, dict) else models if isinstance(models, list) else []
+  for entry in entries:
+    if isinstance(entry, dict):
+      for key in ("alias", "name"):
+        value = entry.get(key)
+        if isinstance(value, str):
+          aliases.add(value)
+  return aliases
+
+
+def shadow_config_text(real_text, models):
+  """Real config plus [models] tables for undeclared catalog models, or None if unparseable."""
+  declared = declared_model_aliases(real_text)
+  if declared is None:
+    return None
+  extra = []
+  for mid, aliases in models:
+    for alias in [mid, *aliases]:
+      if alias in declared or any(c in alias for c in '"\\\n'):
+        continue
+      declared.add(alias)
+      extra.append(f'[models."{alias}"]\nalias = "{alias}"\nname = "{mid}"\nprovider = "mistral"\n')
+  if not extra:
+    return real_text
+  text = real_text.rstrip() + "\n\n" + "\n".join(extra)
+  try:
+    tomllib.loads(text)
+  except tomllib.TOMLDecodeError:
+    return None
+  return text
+
+
+def shadow_home():
+  """The shadow Vibe home the stats run uses, or None when it can't be built."""
+  home = vibe_home()
+  try:
+    real_text = (home / "config.toml").read_text(encoding="utf-8")
+  except (OSError, UnicodeDecodeError):
+    real_text = ""
+  text = shadow_config_text(real_text, catalog_mistral_models())
+  if text is None:
+    return None
+  shadow = budget_path().parent / "vibe-home"
+  shadow.mkdir(parents=True, exist_ok=True)
+  for name, target in (("logs", home / "logs"), ("whoami_cache.json", home / "whoami_cache.json")):
+    link = shadow / name
+    if link.is_symlink():
+      if os.readlink(link) == str(target):
+        continue
+      link.unlink()
+    elif link.exists():
+      continue
+    if target.exists():
+      link.symlink_to(target)
+  tmp = shadow / ".config.toml.tmp"
+  tmp.write_text(text, encoding="utf-8")
+  os.replace(tmp, shadow / "config.toml")
+  return shadow
+
+
+def collect_stats():
+  """The collector's record via the shadow home, or None when it can't run."""
+  shadow = shadow_home()
+  if shadow is None:
+    return None
+  collector = os.path.join(os.environ.get("OMARCHY_PATH", "/usr/share/omarchy"), "bin", "omarchy-agent-usage-vibe")
+  if not os.path.isfile(collector):
+    collector = shutil.which("omarchy-agent-usage-vibe") or collector
+  try:
+    result = subprocess.run(
+      [collector],
+      env={**os.environ, "VIBE_HOME": str(shadow)},
+      stdout=subprocess.PIPE,
+      stderr=subprocess.PIPE,
+      timeout=180,
+    )
+  except (OSError, subprocess.TimeoutExpired) as error:
+    print(f"mistral-plan: stats collector failed: {type(error).__name__}", file=sys.stderr)
+    return None
+  if result.returncode != 0:
+    print(f"mistral-plan: stats collector exited {result.returncode}", file=sys.stderr)
+    return None
+  try:
+    record = json.loads(result.stdout)
+  except ValueError:
+    return None
+  return record if isinstance(record, dict) else None
+
+
+def stats_only_patch(stats, now_ms):
+  """Stats alone, billing figures cleared; fresh limitsFetchedAt for the panel's re-apply guard."""
+  patch = dict(stats)
+  patch.update({"limits": [], "limitsFetchedAt": now_ms, "limitsStale": False})
+  patch.pop("balance", None)
+  return patch
+
+
 def main():
+  stats = collect_stats()
+  now_ms = int(time.time() * 1000)
   try:
     budget, subscription = read_billing()
   except (Refused, VibeUnusable) as error:
     print(f"mistral-plan: {error}", file=sys.stderr)
     forget()
+    if stats:
+      # The sign-in is refused, but local sessions are still real: keep the
+      # stats on the panel with the billing figures cleared.
+      save(stats_only_patch(stats, now_ms))
     return 0
   except SignedOut as error:
     # A keyring still locked at login reads the same, so look again soon.
     print(f"mistral-plan: Vibe's sign-in is {error}; run vibe --setup if this persists", file=sys.stderr)
     forget()
+    if stats:
+      save(stats_only_patch(stats, now_ms))
     return 1
   except (OSError, ValueError) as error:
     print(f"mistral-plan: budget unavailable: {type(error).__name__}", file=sys.stderr)
+    # Keep the last good billing figures and refresh the stats around them.
+    previous = read_json_file(budget_path()) or {}
+    patch = dict(stats) if stats else {}
+    for key in BILLING_KEYS:
+      if key in previous:
+        patch[key] = previous[key]
+    if patch:
+      save(patch)
     return 1
 
-  patch = build_patch(budget, subscription, int(time.time() * 1000))
+  patch = build_patch(budget, subscription, now_ms)
   if patch is None:
     print("mistral-plan: budget answer was not recognisable", file=sys.stderr)
     return 1
-  save(patch)
+  save({**(stats or {}), **patch})
   return 0
 
 

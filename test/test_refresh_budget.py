@@ -6,7 +6,9 @@ import importlib.util
 import json
 import http.server
 import subprocess
+import tempfile
 import threading
+import tomllib
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -47,18 +49,56 @@ class DotenvValue(unittest.TestCase):
 
 
 class BuildPatch(unittest.TestCase):
-  def test_both_pools_get_labelled_meters(self):
+  def test_limit_rows_are_the_vibe_windows_only(self):
     limits = build(vibe(), api(), PAYG_ON)["limits"]
-    self.assertEqual([limit["title"] for limit in limits], ["Vibe", "API"])
+    # Weekly and Monthly are both plain Vibe window rows; the API pool left
+    # the limit rows, so no scoped tick rides the Monthly meter.
+    self.assertEqual([limit["label"] for limit in limits], ["Vibe monthly budget"])
+    self.assertNotIn("title", limits[0])
     self.assertAlmostEqual(limits[0]["percent"], 0.4)
-    self.assertAlmostEqual(limits[1]["percent"], 0.1)
     self.assertEqual(limits[0]["resetsAt"], RESET)
 
-  def test_balance_covers_the_vibe_pool_only(self):
+  def test_a_week_window_gets_its_own_row(self):
+    week = {"name": "week", "counts_for": "user", "amount": None, "used": None,
+            "usage_percentage": 5.0, "included": True, "resets_at": "2026-12-08T00:00:00Z"}
+    limits = build(vibe(windows=[week]), api())["limits"]
+    self.assertEqual(limits[0]["label"], "Vibe weekly budget")
+    self.assertNotIn("title", limits[0])
+    self.assertAlmostEqual(limits[0]["percent"], 0.05)
+    self.assertEqual(limits[0]["resetsAt"], "2026-12-08T00:00:00Z")
+    self.assertEqual([limit["label"] for limit in limits],
+                     ["Vibe weekly budget", "Vibe monthly budget"])
+
+  def test_a_bad_week_window_is_dropped_but_the_month_stays(self):
+    for windows in (
+      [{"name": "week", "usage_percentage": "5", "resets_at": "2026-12-08T00:00:00Z"}],
+      [{"name": "week", "usage_percentage": 5.0, "resets_at": "<img>"}],
+      [{"name": "fortnight", "usage_percentage": 5.0, "resets_at": "2026-12-08T00:00:00Z"}],
+      "not-a-list",
+    ):
+      with self.subTest(windows=windows):
+        limits = build(vibe(windows=windows))["limits"]
+        self.assertEqual([limit["label"] for limit in limits], ["Vibe monthly budget"])
+
+  def test_balance_is_the_api_credit(self):
     self.assertEqual(
       build(vibe(), api(), PAYG_ON)["balance"],
+      {"remaining": 27.0, "funded": 30.0, "spent": 3.0, "currency": "EUR"},
+    )
+
+  def test_balance_falls_back_to_the_vibe_pool_without_an_api_pool(self):
+    self.assertEqual(
+      build(vibe())["balance"],
       {"remaining": 180.0, "funded": 300.0, "spent": 120.0, "currency": "EUR"},
     )
+    self.assertEqual(
+      build(vibe(), api(currency="<b>EUR</b>"))["balance"],
+      {"remaining": 180.0, "funded": 300.0, "spent": 120.0, "currency": "EUR"},
+    )
+
+  def test_spent_keeps_sub_cent_precision_for_the_hover_tooltip(self):
+    balance = build(vibe(), api(usage_percentage=0.00006, initial_budget=12.7415))["balance"]
+    self.assertEqual(balance["spent"], 0.000008)
 
   def test_full_pool_leaves_nothing_remaining(self):
     balance = build(vibe(usage_percentage=100.0))["balance"]
@@ -68,6 +108,16 @@ class BuildPatch(unittest.TestCase):
     self.assertEqual(build(vibe(), subscription=PAYG_ON)["tierLabel"], "Team · PAYG")
     self.assertEqual(build(vibe(), subscription=PAYG_OFF)["tierLabel"], "Team")
 
+  def test_the_individual_chat_plan_reads_as_pro(self):
+    # Mistral's internal name for the chat plan sold as Pro, as Omarchy's own
+    # collector maps it from the whoami cache.
+    subscription = {"plan_name": "INDIVIDUAL", "payg_enabled": False, "vibe_payg_enabled": False}
+    self.assertEqual(build(vibe(), subscription=subscription)["tierLabel"], "Pro")
+
+  def test_an_unknown_plan_name_is_capitalized(self):
+    subscription = {"plan_name": "ACME", "payg_enabled": False}
+    self.assertEqual(build(vibe(), subscription=subscription)["tierLabel"], "Acme")
+
   def test_no_subscription_answer_leaves_the_tier_alone(self):
     self.assertNotIn("tierLabel", build(vibe()))
 
@@ -75,8 +125,9 @@ class BuildPatch(unittest.TestCase):
     patch = build(vibe(), subscription={"plan_name": '<img src="https://example.invalid/t">', "payg_enabled": True})
     self.assertNotIn("tierLabel", patch)
 
-  def test_bad_api_pool_is_dropped_but_vibe_stays(self):
-    self.assertEqual([limit["title"] for limit in build(vibe(), api(currency="<b>EUR</b>"))["limits"]], ["Vibe"])
+  def test_bad_api_pool_still_leaves_the_vibe_rows(self):
+    limits = build(vibe(), api(currency="<b>EUR</b>"))["limits"]
+    self.assertEqual([limit["label"] for limit in limits], ["Vibe monthly budget"])
 
   def test_implausible_vibe_pools_are_rejected(self):
     for name, pool in {
@@ -96,6 +147,96 @@ class BuildPatch(unittest.TestCase):
 
   def test_non_object_answer_is_rejected(self):
     self.assertIsNone(plugin.build_patch([], None, 1))
+
+
+class CatalogModels(unittest.TestCase):
+  def write_cache(self, root, entries):
+    home = Path(root)
+    cache = {f"cred{i}": {"stored_at_timestamp": i + 1, "payload": payload} for i, payload in enumerate(entries)}
+    (home / "model_catalog_cache.json").write_text(json.dumps(cache))
+    return home
+
+  def test_only_mistral_publishers_are_declared(self):
+    with tempfile.TemporaryDirectory() as root:
+      home = self.write_cache(root, [{"models": [
+        {"id": "mistral-5-0-flash", "publisher": "mistral", "aliases": ["mistral-5-flash"]},
+        {"id": "zai-glm-5-3", "publisher": "zai", "aliases": ["glm-5-3"]},
+        {"id": "deepseek-v4", "publisher": "deepseek"},
+        {"id": "no-publisher", "aliases": []},
+      ]}])
+      with mock.patch.object(plugin, "vibe_home", return_value=home):
+        self.assertEqual(plugin.catalog_mistral_models(), [("mistral-5-0-flash", ["mistral-5-flash"])])
+
+  def test_the_newest_cache_entry_wins(self):
+    with tempfile.TemporaryDirectory() as root:
+      home = self.write_cache(root, [
+        {"models": [{"id": "old-model", "publisher": "mistral"}]},
+        {"models": [{"id": "new-model", "publisher": "mistral"}]},
+      ])
+      with mock.patch.object(plugin, "vibe_home", return_value=home):
+        self.assertEqual(plugin.catalog_mistral_models(), [("new-model", [])])
+
+  def test_a_missing_cache_declares_nothing(self):
+    with tempfile.TemporaryDirectory() as root:
+      with mock.patch.object(plugin, "vibe_home", return_value=Path(root)):
+        self.assertEqual(plugin.catalog_mistral_models(), [])
+
+
+class ShadowConfig(unittest.TestCase):
+  def test_catalog_models_are_appended(self):
+    text = plugin.shadow_config_text('theme = "x"\n', [("mistral-5-0-flash", ["mistral-5-flash"])])
+    parsed = tomllib.loads(text)
+    self.assertEqual(parsed["theme"], "x")
+    self.assertEqual(parsed["models"]["mistral-5-0-flash"]["provider"], "mistral")
+    self.assertEqual(parsed["models"]["mistral-5-flash"]["name"], "mistral-5-0-flash")
+
+  def test_already_declared_aliases_are_not_duplicated(self):
+    real = '[models."mistral-5-0-flash"]\nalias = "mistral-5-0-flash"\nprovider = "mistral"\n'
+    self.assertEqual(plugin.shadow_config_text(real, [("mistral-5-0-flash", [])]), real)
+
+  def test_an_unparseable_real_config_is_left_alone(self):
+    self.assertIsNone(plugin.shadow_config_text("not [valid toml", [("m", [])]))
+
+  def test_aliases_that_would_break_toml_are_skipped(self):
+    text = plugin.shadow_config_text("", [("mid", ['bad"alias'])])
+    parsed = tomllib.loads(text)
+    self.assertEqual(parsed["models"]["mid"]["name"], "mid")
+    self.assertNotIn('bad"alias', parsed["models"])
+
+
+class StatsOnlyPatch(unittest.TestCase):
+  def test_billing_figures_are_cleared_and_stats_kept(self):
+    stats = {"totalSessions": 3, "limits": [{"label": "x"}], "limitsFetchedAt": 1,
+             "balance": {"remaining": 1.0}, "tierLabel": "Pro"}
+    patch = plugin.stats_only_patch(stats, 999)
+    self.assertEqual(patch["limits"], [])
+    self.assertEqual(patch["limitsFetchedAt"], 999)
+    self.assertNotIn("balance", patch)
+    self.assertEqual(patch["totalSessions"], 3)
+    self.assertEqual(patch["tierLabel"], "Pro")
+
+
+class CollectStats(unittest.TestCase):
+  def test_the_collector_runs_against_the_shadow_home(self):
+    with (
+      mock.patch.object(plugin, "shadow_home", return_value=Path("/shadow")),
+      mock.patch.object(plugin.subprocess, "run") as run,
+    ):
+      run.return_value = subprocess.CompletedProcess([], 0, stdout=b'{"totalSessions": 2}', stderr=b"")
+      self.assertEqual(plugin.collect_stats(), {"totalSessions": 2})
+      self.assertEqual(run.call_args.kwargs["env"]["VIBE_HOME"], "/shadow")
+
+  def test_a_failing_collector_yields_no_stats(self):
+    with (
+      mock.patch.object(plugin, "shadow_home", return_value=Path("/shadow")),
+      mock.patch.object(plugin.subprocess, "run") as run,
+    ):
+      run.return_value = subprocess.CompletedProcess([], 1, stdout=b"", stderr=b"boom")
+      self.assertIsNone(plugin.collect_stats())
+
+  def test_no_shadow_home_means_no_stats_run(self):
+    with mock.patch.object(plugin, "shadow_home", return_value=None):
+      self.assertIsNone(plugin.collect_stats())
 
 
 class ReadBilling(unittest.TestCase):

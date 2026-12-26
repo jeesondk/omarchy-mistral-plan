@@ -1,0 +1,34 @@
+--- a/Panel.qml
++++ b/Panel.qml
+@@ -3595,12 +3595,30 @@
+       width: parent.width
+       implicitHeight: balanceTitle.implicitHeight
+ 
++      // Optional local patch: hover shows the API credit usage in
++      // EUR. The balance record carries spent, funded, and currency; small
++      // amounts get more decimals so tiny usages stay visible.
++      HoverHandler { id: balanceHover }
++
++      PanelToolTip {
++        visible: balanceHover.hovered && !!section.balance
++        text: {
++          var b = section.balance
++          if (!b) return ""
++          var spent = Number(b.spent || 0)
++          var decimals = spent > 0 && spent < 0.01 ? 6 : 2
++          return root.currencyPrefix(b.currency) + Commons.I18n.formatNumber(spent, decimals)
++            + " of " + root.formatMoney(Number(b.funded || 0), b.currency) + " API credit used"
++        }
++      }
++
+       Text {
+         id: balanceTitle
+         textFormat: Text.PlainText
+         width: parent.width * root.labelColumnRatio
+         anchors.verticalCenter: parent.verticalCenter
+-        text: Commons.I18n.t("agents.balance")
++        // Optional local patch: the row shows the API credit.
++        text: "API credit"
+         color: root.foreground
+         font.family: root.fontFamily
+         font.pixelSize: Style.font.bodySmall
